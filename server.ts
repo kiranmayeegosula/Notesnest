@@ -264,6 +264,15 @@ export async function createApp(): Promise<Express> {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
+  app.get('/api', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      service: 'notenest-server',
+      runtime: IS_VERCEL ? 'vercel' : 'node',
+      storage: getStorageMode(),
+    });
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
