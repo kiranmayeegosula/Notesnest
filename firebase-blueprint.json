@@ -1,0 +1,305 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile settings and display identity for NoteNest.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Authentication user ID."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "User display name shown in dashboard greeting."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "photoURL", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Default or custom category for organizing notes.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50,
+          "description": "Category display name."
+        },
+        "color": {
+          "type": "string",
+          "enum": ["indigo", "emerald", "amber", "rose", "sky", "slate"],
+          "maxLength": 20,
+          "description": "Accent color token."
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Whether this is a default NoteNest category."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "name", "color", "createdAt", "updatedAt"]
+    },
+    "Note": {
+      "title": "Note",
+      "description": "Rich productivity note supporting descriptions, checklists, categories, favorites, pinning, reminders, archiving, and trash.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Note title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Short summary description for the note."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Note body text."
+        },
+        "categoryId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Associated category ID or empty string."
+        },
+        "categoryName": {
+          "type": "string",
+          "maxLength": 50,
+          "description": "Denormalized category name for display."
+        },
+        "color": {
+          "type": "string",
+          "enum": ["indigo", "emerald", "amber", "rose", "sky", "slate"],
+          "maxLength": 20,
+          "description": "Card accent palette token."
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Whether the note is marked as a favorite."
+        },
+        "isPinned": {
+          "type": "boolean",
+          "description": "Whether the note is pinned to the top."
+        },
+        "isArchived": {
+          "type": "boolean",
+          "description": "Whether the note is archived."
+        },
+        "isTrashed": {
+          "type": "boolean",
+          "description": "Whether the note is in Trash."
+        },
+        "checklist": {
+          "type": "array",
+          "description": "Bounded list (max 50 items) of { id: string, text: string, done: boolean }."
+        },
+        "reminderAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO 8601 reminder date-time string or empty string when unset."
+        },
+        "reminderCompleted": {
+          "type": "boolean",
+          "description": "Whether the reminder has been completed."
+        },
+        "trashedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when moved to trash, or null when active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "content",
+        "categoryId",
+        "categoryName",
+        "color",
+        "isFavorite",
+        "isPinned",
+        "isArchived",
+        "isTrashed",
+        "checklist",
+        "reminderAt",
+        "reminderCompleted",
+        "trashedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Reminder": {
+      "title": "Reminder",
+      "description": "Standalone scheduled reminder with title, description, and date/time.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Reminder title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional reminder details."
+        },
+        "remindAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "ISO 8601 date-time string."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether reminder is completed."
+        },
+        "noteId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional linked note ID or empty string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "description",
+        "remindAt",
+        "completed",
+        "noteId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChecklistTask": {
+      "title": "ChecklistTask",
+      "description": "Standalone quick checklist task item.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Task description."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Completion state."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "maxLength": 12,
+          "description": "Task priority level."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "title", "completed", "priority", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile document."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "User-owned note categories."
+    },
+    "/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/Note" },
+      "description": "User-owned notes, checklists, and reminders."
+    },
+    "/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/Reminder" },
+      "description": "User-owned standalone scheduled reminders."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/ChecklistTask" },
+      "description": "User-owned quick checklist tasks."
+    }
+  }
+}

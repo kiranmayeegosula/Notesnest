@@ -1,0 +1,6 @@
+{
+  "name": "NoteNest",
+  "description": "NoteNest is a modern productivity and notes management workspace with checklists, reminders, categories, and cloud persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
