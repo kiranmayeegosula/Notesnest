@@ -4,7 +4,7 @@ import { handleApiRequest } from '../server.ts';
 type VercelRequest = Request & { _body?: boolean };
 
 export default async function handler(req: VercelRequest, res: Response): Promise<void> {
-  const parsedUrl = new URL(req.url || '/', 'http://localhost');
+  const parsedUrl = new URL(req.url || '/', 'http://notenest.local');
   const rewrittenPath = parsedUrl.searchParams.get('__path');
 
   if (rewrittenPath !== null) {
