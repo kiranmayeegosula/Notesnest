@@ -1,13 +1,14 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import {
   createId,
+  getStorageMode,
   hashToken,
   readDatabase,
   recordSecurityEvent,
@@ -25,6 +26,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const IS_VERCEL = Boolean(process.env.VERCEL);
 const isProduction = process.env.NODE_ENV === 'production';
 const SESSION_COOKIE_NAME = 'notenest_session';
 const ALLOWED_COLORS: NoteColor[] = ['indigo', 'emerald', 'amber', 'rose', 'sky', 'slate'];
@@ -33,6 +35,14 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 interface AuthenticatedRequest extends Request {
   authUser?: StoredUser;
   sessionTokenHash?: string;
+}
+
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void,
+): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -177,34 +187,36 @@ function verifyMutationOrigin(req: Request, res: Response, next: NextFunction): 
   res.status(403).json({ error: 'Cross-site request rejected.' });
 }
 
-function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
-  if (!rawToken) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
+const requireAuth: RequestHandler = asyncHandler(
+  async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
+    if (!rawToken) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
 
-  const tokenHash = hashToken(rawToken);
-  const db = readDatabase();
-  const now = Date.now();
+    const tokenHash = hashToken(rawToken);
+    const db = await readDatabase();
+    const now = Date.now();
 
-  const session = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
-  if (!session) {
-    res.status(401).json({ error: 'Session expired or invalid.' });
-    return;
-  }
+    const session = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
+    if (!session) {
+      res.status(401).json({ error: 'Session expired or invalid.' });
+      return;
+    }
 
-  const user = db.users.find((u) => u.id === session.userId);
-  if (!user) {
-    res.status(401).json({ error: 'User account not found.' });
-    return;
-  }
+    const user = db.users.find((u) => u.id === session.userId);
+    if (!user) {
+      res.status(401).json({ error: 'User account not found.' });
+      return;
+    }
 
-  req.authUser = user;
-  req.sessionTokenHash = tokenHash;
-  next();
-}
+    req.authUser = user;
+    req.sessionTokenHash = tokenHash;
+    next();
+  },
+);
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   if (!req.authUser || !isAuthorizedAdminEmail(req.authUser.email)) {
@@ -247,7 +259,7 @@ function formatIcsUtcDate(date: Date): string {
   );
 }
 
-async function createApp() {
+export async function createApp(): Promise<Express> {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
@@ -256,194 +268,210 @@ async function createApp() {
     res.json({
       ok: true,
       service: 'notenest-server',
+      runtime: IS_VERCEL ? 'vercel' : 'node',
+      storage: getStorageMode(),
+      adminEmailConfigured: Boolean(process.env.ADMIN_EMAIL?.trim()),
       timestamp: new Date().toISOString(),
     });
   });
 
-  // --- Authentication Routes (Users & Login Portal) ---
-  app.post('/api/auth/register', verifyMutationOrigin, async (req: Request, res: Response) => {
-    const body = req.body as Record<string, unknown> | undefined;
-    if (!body || typeof body !== 'object') {
-      res.status(400).json({ error: 'Invalid request body.' });
-      return;
-    }
+  // --- Authentication Routes ---
+  app.post(
+    '/api/auth/register',
+    verifyMutationOrigin,
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Invalid request body.' });
+        return;
+      }
 
-    const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
-    const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
+      const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const confirmPassword =
+        typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
 
-    if (fullName.length < 2 || fullName.length > 100) {
-      res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
-      return;
-    }
-    if (!EMAIL_REGEX.test(email) || email.length > 160) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (password.length < 8 || password.length > 128) {
-      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-      return;
-    }
-    if (password !== confirmPassword) {
-      res.status(400).json({ error: 'Password and confirm password do not match.' });
-      return;
-    }
+      if (fullName.length < 2 || fullName.length > 100) {
+        res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
+        return;
+      }
+      if (!EMAIL_REGEX.test(email) || email.length > 160) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+        return;
+      }
+      if (password !== confirmPassword) {
+        res.status(400).json({ error: 'Password and confirm password do not match.' });
+        return;
+      }
 
-    const db = readDatabase();
-    const ownerOnlyActive =
-      process.env.ALLOW_PUBLIC_REGISTRATION === 'false' || !db.settings.allowPublicRegistration;
-    if (ownerOnlyActive && !isAuthorizedAdminEmail(email)) {
+      const db = await readDatabase();
+      const ownerOnlyActive =
+        process.env.ALLOW_PUBLIC_REGISTRATION === 'false' || !db.settings.allowPublicRegistration;
+      if (ownerOnlyActive && !isAuthorizedAdminEmail(email)) {
+        recordSecurityEvent(
+          db,
+          'registration_rejected',
+          email,
+          'Blocked registration while owner-only access mode is active.',
+        );
+        await writeDatabase(db);
+        res.status(403).json({
+          error: 'Account registration is currently restricted to the authorized owner.',
+        });
+        return;
+      }
+
+      const existing = db.users.find((u) => u.email === email);
+      if (existing) {
+        res.status(409).json({ error: 'An account with this email address already exists.' });
+        return;
+      }
+
+      const passwordHash = await bcrypt.hash(password, 12);
+      const nowIso = new Date().toISOString();
+      const newUser: StoredUser = {
+        id: createId('usr'),
+        fullName,
+        email,
+        passwordHash,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      db.users.push(newUser);
+      seedStarterWorkspaceForUser(db, newUser.id);
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+      db.sessions.push({
+        tokenHash: hashToken(rawToken),
+        userId: newUser.id,
+        rememberMe: true,
+        expiresAt,
+        createdAt: nowIso,
+      });
+
       recordSecurityEvent(
         db,
-        'registration_rejected',
-        email,
-        'Blocked registration while owner-only access mode is active.',
+        'register',
+        newUser.email,
+        isAuthorizedAdminEmail(newUser.email)
+          ? 'Authorized owner account registered.'
+          : 'Standard user account registered.',
       );
-      writeDatabase(db);
-      res.status(403).json({
-        error: 'Account registration is currently restricted to the authorized owner.',
+      await writeDatabase(db);
+      setSessionCookie(req, res, rawToken, true);
+      res.status(201).json({
+        user: sanitizePublicUser(newUser),
+        message: 'Account created successfully.',
       });
-      return;
-    }
+    }),
+  );
 
-    const existing = db.users.find((u) => u.email === email);
-    if (existing) {
-      res.status(409).json({ error: 'An account with this email address already exists.' });
-      return;
-    }
+  app.post(
+    '/api/auth/login',
+    verifyMutationOrigin,
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Invalid request body.' });
+        return;
+      }
 
-    const passwordHash = await bcrypt.hash(password, 12);
-    const nowIso = new Date().toISOString();
-    const newUser: StoredUser = {
-      id: createId('usr'),
-      fullName,
-      email,
-      passwordHash,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const rememberMe = Boolean(body.rememberMe);
 
-    db.users.push(newUser);
-    seedStarterWorkspaceForUser(db, newUser.id);
+      if (!EMAIL_REGEX.test(email) || !password) {
+        res.status(400).json({ error: 'Please enter a valid email address and password.' });
+        return;
+      }
 
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
-    db.sessions.push({
-      tokenHash: hashToken(rawToken),
-      userId: newUser.id,
-      rememberMe: true,
-      expiresAt,
-      createdAt: nowIso,
-    });
+      const db = await readDatabase();
+      const user = db.users.find((u) => u.email === email);
+      if (!user) {
+        recordSecurityEvent(db, 'login_failed', email, 'Login failed: unknown email.');
+        await writeDatabase(db);
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
 
-    recordSecurityEvent(
-      db,
-      'register',
-      newUser.email,
-      isAuthorizedAdminEmail(newUser.email)
-        ? 'Authorized owner account registered.'
-        : 'Standard user account registered.',
-    );
-    writeDatabase(db);
-    setSessionCookie(req, res, rawToken, true);
-    res.status(201).json({
-      user: sanitizePublicUser(newUser),
-      message: 'Account created successfully.',
-    });
-  });
+      const passwordMatches = await bcrypt.compare(password, user.passwordHash);
+      if (!passwordMatches) {
+        recordSecurityEvent(db, 'login_failed', email, 'Login failed: incorrect password.');
+        await writeDatabase(db);
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
 
-  app.post('/api/auth/login', verifyMutationOrigin, async (req: Request, res: Response) => {
-    const body = req.body as Record<string, unknown> | undefined;
-    if (!body || typeof body !== 'object') {
-      res.status(400).json({ error: 'Invalid request body.' });
-      return;
-    }
+      const now = Date.now();
+      db.sessions = db.sessions.filter((s) => s.expiresAt > now);
 
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const password = typeof body.password === 'string' ? body.password : '';
-    const rememberMe = Boolean(body.rememberMe);
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+      db.sessions.push({
+        tokenHash: hashToken(rawToken),
+        userId: user.id,
+        rememberMe,
+        expiresAt: now + ttlMs,
+        createdAt: new Date().toISOString(),
+      });
 
-    if (!EMAIL_REGEX.test(email) || !password) {
-      res.status(400).json({ error: 'Please enter a valid email address and password.' });
-      return;
-    }
-
-    const db = readDatabase();
-    const user = db.users.find((u) => u.email === email);
-    if (!user) {
-      recordSecurityEvent(db, 'login_failed', email, 'Login failed: unknown email.');
-      writeDatabase(db);
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    const passwordMatches = await bcrypt.compare(password, user.passwordHash);
-    if (!passwordMatches) {
-      recordSecurityEvent(db, 'login_failed', email, 'Login failed: incorrect password.');
-      writeDatabase(db);
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    const now = Date.now();
-    db.sessions = db.sessions.filter((s) => s.expiresAt > now);
-
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
-    db.sessions.push({
-      tokenHash: hashToken(rawToken),
-      userId: user.id,
-      rememberMe,
-      expiresAt: now + ttlMs,
-      createdAt: new Date().toISOString(),
-    });
-
-    recordSecurityEvent(
-      db,
-      'login_success',
-      user.email,
-      isAuthorizedAdminEmail(user.email)
-        ? 'Authorized owner authenticated.'
-        : 'Standard user authenticated.',
-    );
-    writeDatabase(db);
-    setSessionCookie(req, res, rawToken, rememberMe);
-    res.json({
-      user: sanitizePublicUser(user),
-      message: 'Signed in successfully.',
-    });
-  });
+      recordSecurityEvent(
+        db,
+        'login_success',
+        user.email,
+        isAuthorizedAdminEmail(user.email)
+          ? 'Authorized owner authenticated.'
+          : 'Standard user authenticated.',
+      );
+      await writeDatabase(db);
+      setSessionCookie(req, res, rawToken, rememberMe);
+      res.json({
+        user: sanitizePublicUser(user),
+        message: 'Signed in successfully.',
+      });
+    }),
+  );
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({ user: sanitizePublicUser(req.authUser!) });
   });
 
-  app.post('/api/auth/logout', verifyMutationOrigin, (req: AuthenticatedRequest, res: Response) => {
-    const cookies = parseCookies(req.headers.cookie);
-    const rawToken = cookies[SESSION_COOKIE_NAME];
-    if (rawToken) {
-      const tokenHash = hashToken(rawToken);
-      const db = readDatabase();
-      const existingSession = db.sessions.find((s) => s.tokenHash === tokenHash);
-      const sessionUser = existingSession
-        ? db.users.find((u) => u.id === existingSession.userId)
-        : undefined;
-      db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
-      if (sessionUser) {
-        recordSecurityEvent(db, 'logout', sessionUser.email, 'Signed out and ended session.');
+  app.post(
+    '/api/auth/logout',
+    verifyMutationOrigin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const cookies = parseCookies(req.headers.cookie);
+      const rawToken = cookies[SESSION_COOKIE_NAME];
+      if (rawToken) {
+        const tokenHash = hashToken(rawToken);
+        const db = await readDatabase();
+        const existingSession = db.sessions.find((s) => s.tokenHash === tokenHash);
+        const sessionUser = existingSession
+          ? db.users.find((u) => u.id === existingSession.userId)
+          : undefined;
+        db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
+        if (sessionUser) {
+          recordSecurityEvent(db, 'logout', sessionUser.email, 'Signed out and ended session.');
+        }
+        await writeDatabase(db);
       }
-      writeDatabase(db);
-    }
-    clearSessionCookie(req, res);
-    res.json({ ok: true, message: 'Logged out successfully.' });
-  });
+      clearSessionCookie(req, res);
+      res.json({ ok: true, message: 'Logged out successfully.' });
+    }),
+  );
 
   app.patch(
     '/api/auth/profile',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const body = req.body as Record<string, unknown> | undefined;
       const fullName = typeof body?.fullName === 'string' ? body.fullName.trim().slice(0, 100) : '';
       if (fullName.length < 2) {
@@ -451,7 +479,7 @@ async function createApp() {
         return;
       }
 
-      const db = readDatabase();
+      const db = await readDatabase();
       const target = db.users.find((u) => u.id === req.authUser!.id);
       if (!target) {
         res.status(404).json({ error: 'User not found.' });
@@ -460,9 +488,9 @@ async function createApp() {
 
       target.fullName = fullName;
       target.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ user: sanitizePublicUser(target) });
-    },
+    }),
   );
 
   app.post('/api/auth/forgot-password', verifyMutationOrigin, (req: Request, res: Response) => {
@@ -506,144 +534,158 @@ async function createApp() {
   });
 
   // --- Protected Workspace Data Routes ---
-  app.get('/api/workspace', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const userId = req.authUser!.id;
-    const db = readDatabase();
+  app.get(
+    '/api/workspace',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.authUser!.id;
+      const db = await readDatabase();
 
-    const categories = db.categories
-      .filter((c) => c.ownerId === userId)
-      .sort((a, b) => {
-        if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
+      const categories = db.categories
+        .filter((c) => c.ownerId === userId)
+        .sort((a, b) => {
+          if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
 
-    const notes = db.notes
-      .filter((n) => n.ownerId === userId)
-      .sort((a, b) => {
-        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-        return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-      });
+      const notes = db.notes
+        .filter((n) => n.ownerId === userId)
+        .sort((a, b) => {
+          if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        });
 
-    const reminders = db.reminders
-      .filter((r) => r.ownerId === userId)
-      .sort((a, b) => {
-        if (a.completed !== b.completed) return a.completed ? 1 : -1;
-        return new Date(a.remindAt).getTime() - new Date(b.remindAt).getTime();
-      });
+      const reminders = db.reminders
+        .filter((r) => r.ownerId === userId)
+        .sort((a, b) => {
+          if (a.completed !== b.completed) return a.completed ? 1 : -1;
+          return new Date(a.remindAt).getTime() - new Date(b.remindAt).getTime();
+        });
 
-    const tasks = db.tasks
-      .filter((t) => t.ownerId === userId)
-      .sort((a, b) => {
-        if (a.completed !== b.completed) return a.completed ? 1 : -1;
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      });
+      const tasks = db.tasks
+        .filter((t) => t.ownerId === userId)
+        .sort((a, b) => {
+          if (a.completed !== b.completed) return a.completed ? 1 : -1;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        });
 
-    res.json({ categories, notes, reminders, tasks });
-  });
+      res.json({ categories, notes, reminders, tasks });
+    }),
+  );
 
   // --- Notes CRUD ---
-  app.post('/api/notes', verifyMutationOrigin, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const userId = req.authUser!.id;
-    const body = req.body as Record<string, unknown> | undefined;
-    if (!body || typeof body !== 'object') {
-      res.status(400).json({ error: 'Invalid note payload.' });
-      return;
-    }
+  app.post(
+    '/api/notes',
+    verifyMutationOrigin,
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.authUser!.id;
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Invalid note payload.' });
+        return;
+      }
 
-    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
-    const description =
-      typeof body.description === 'string' ? body.description.trim().slice(0, 500) : '';
-    const content = typeof body.content === 'string' ? body.content.trim().slice(0, 20000) : '';
-    const checklist = sanitizeChecklist(body.checklist);
-    const safeTitle =
-      title.length === 0 && content.length === 0 && checklist.length === 0
-        ? 'Untitled Note'
-        : title;
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+      const description =
+        typeof body.description === 'string' ? body.description.trim().slice(0, 500) : '';
+      const content = typeof body.content === 'string' ? body.content.trim().slice(0, 20000) : '';
+      const checklist = sanitizeChecklist(body.checklist);
+      const safeTitle =
+        title.length === 0 && content.length === 0 && checklist.length === 0
+          ? 'Untitled Note'
+          : title;
 
-    const nowIso = new Date().toISOString();
-    const note = {
-      id: createId('note'),
-      ownerId: userId,
-      title: safeTitle,
-      description,
-      content,
-      categoryId: typeof body.categoryId === 'string' ? body.categoryId.slice(0, 128) : '',
-      categoryName:
-        typeof body.categoryName === 'string' && body.categoryName.trim()
+      const nowIso = new Date().toISOString();
+      const note = {
+        id: createId('note'),
+        ownerId: userId,
+        title: safeTitle,
+        description,
+        content,
+        categoryId: typeof body.categoryId === 'string' ? body.categoryId.slice(0, 128) : '',
+        categoryName:
+          typeof body.categoryName === 'string' && body.categoryName.trim()
+            ? body.categoryName.trim().slice(0, 50)
+            : 'Other',
+        color: sanitizeColor(body.color),
+        isFavorite: Boolean(body.isFavorite),
+        isPinned: Boolean(body.isPinned),
+        isArchived: Boolean(body.isArchived),
+        isTrashed: false,
+        checklist,
+        reminderAt: typeof body.reminderAt === 'string' ? body.reminderAt.slice(0, 40) : '',
+        reminderCompleted: Boolean(body.reminderCompleted),
+        trashedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const db = await readDatabase();
+      db.notes.push(note);
+      await writeDatabase(db);
+      res.status(201).json({ note });
+    }),
+  );
+
+  app.put(
+    '/api/notes/:id',
+    verifyMutationOrigin,
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.authUser!.id;
+      const body = req.body as Record<string, unknown> | undefined;
+      const db = await readDatabase();
+      const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
+      if (!note) {
+        res.status(404).json({ error: 'Note not found.' });
+        return;
+      }
+      if (note.isTrashed) {
+        res.status(400).json({ error: 'Restore note from Trash before editing.' });
+        return;
+      }
+
+      const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 200) : '';
+      const description =
+        typeof body?.description === 'string' ? body.description.trim().slice(0, 500) : '';
+      const content = typeof body?.content === 'string' ? body.content.trim().slice(0, 20000) : '';
+      const checklist = sanitizeChecklist(body?.checklist);
+      const safeTitle =
+        title.length === 0 && content.length === 0 && checklist.length === 0
+          ? 'Untitled Note'
+          : title;
+
+      note.title = safeTitle;
+      note.description = description;
+      note.content = content;
+      note.categoryId = typeof body?.categoryId === 'string' ? body.categoryId.slice(0, 128) : '';
+      note.categoryName =
+        typeof body?.categoryName === 'string' && body.categoryName.trim()
           ? body.categoryName.trim().slice(0, 50)
-          : 'Other',
-      color: sanitizeColor(body.color),
-      isFavorite: Boolean(body.isFavorite),
-      isPinned: Boolean(body.isPinned),
-      isArchived: Boolean(body.isArchived),
-      isTrashed: false,
-      checklist,
-      reminderAt: typeof body.reminderAt === 'string' ? body.reminderAt.slice(0, 40) : '',
-      reminderCompleted: Boolean(body.reminderCompleted),
-      trashedAt: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
+          : 'Other';
+      note.color = sanitizeColor(body?.color);
+      note.isFavorite = Boolean(body?.isFavorite);
+      note.isPinned = Boolean(body?.isPinned);
+      note.isArchived = Boolean(body?.isArchived);
+      note.checklist = checklist;
+      note.reminderAt = typeof body?.reminderAt === 'string' ? body.reminderAt.slice(0, 40) : '';
+      note.reminderCompleted = Boolean(body?.reminderCompleted);
+      note.updatedAt = new Date().toISOString();
 
-    const db = readDatabase();
-    db.notes.push(note);
-    writeDatabase(db);
-    res.status(201).json({ note });
-  });
-
-  app.put('/api/notes/:id', verifyMutationOrigin, requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const userId = req.authUser!.id;
-    const body = req.body as Record<string, unknown> | undefined;
-    const db = readDatabase();
-    const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
-    if (!note) {
-      res.status(404).json({ error: 'Note not found.' });
-      return;
-    }
-    if (note.isTrashed) {
-      res.status(400).json({ error: 'Restore note from Trash before editing.' });
-      return;
-    }
-
-    const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 200) : '';
-    const description =
-      typeof body?.description === 'string' ? body.description.trim().slice(0, 500) : '';
-    const content = typeof body?.content === 'string' ? body.content.trim().slice(0, 20000) : '';
-    const checklist = sanitizeChecklist(body?.checklist);
-    const safeTitle =
-      title.length === 0 && content.length === 0 && checklist.length === 0
-        ? 'Untitled Note'
-        : title;
-
-    note.title = safeTitle;
-    note.description = description;
-    note.content = content;
-    note.categoryId = typeof body?.categoryId === 'string' ? body.categoryId.slice(0, 128) : '';
-    note.categoryName =
-      typeof body?.categoryName === 'string' && body.categoryName.trim()
-        ? body.categoryName.trim().slice(0, 50)
-        : 'Other';
-    note.color = sanitizeColor(body?.color);
-    note.isFavorite = Boolean(body?.isFavorite);
-    note.isPinned = Boolean(body?.isPinned);
-    note.isArchived = Boolean(body?.isArchived);
-    note.checklist = checklist;
-    note.reminderAt = typeof body?.reminderAt === 'string' ? body.reminderAt.slice(0, 40) : '';
-    note.reminderCompleted = Boolean(body?.reminderCompleted);
-    note.updatedAt = new Date().toISOString();
-
-    writeDatabase(db);
-    res.json({ note });
-  });
+      await writeDatabase(db);
+      res.json({ note });
+    }),
+  );
 
   app.patch(
     '/api/notes/:id/flags',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
-      const db = readDatabase();
+      const db = await readDatabase();
       const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
       if (!note) {
         res.status(404).json({ error: 'Note not found.' });
@@ -653,19 +695,19 @@ async function createApp() {
       if (typeof body?.isFavorite === 'boolean') note.isFavorite = body.isFavorite;
       if (typeof body?.isArchived === 'boolean') note.isArchived = body.isArchived;
       note.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ note });
-    },
+    }),
   );
 
   app.patch(
     '/api/notes/:id/checklist',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
-      const db = readDatabase();
+      const db = await readDatabase();
       const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
       if (!note) {
         res.status(404).json({ error: 'Note not found.' });
@@ -673,19 +715,19 @@ async function createApp() {
       }
       note.checklist = sanitizeChecklist(body?.checklist);
       note.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ note });
-    },
+    }),
   );
 
   app.patch(
     '/api/notes/:id/reminder',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
-      const db = readDatabase();
+      const db = await readDatabase();
       const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
       if (!note) {
         res.status(404).json({ error: 'Note not found.' });
@@ -693,18 +735,18 @@ async function createApp() {
       }
       note.reminderCompleted = Boolean(body?.reminderCompleted);
       note.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ note });
-    },
+    }),
   );
 
   app.post(
     '/api/notes/:id/trash',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
       if (!note) {
         res.status(404).json({ error: 'Note not found.' });
@@ -715,18 +757,18 @@ async function createApp() {
       note.isPinned = false;
       note.trashedAt = nowIso;
       note.updatedAt = nowIso;
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ note });
-    },
+    }),
   );
 
   app.post(
     '/api/notes/:id/restore',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       const note = db.notes.find((n) => n.id === req.params.id && n.ownerId === userId);
       if (!note) {
         res.status(404).json({ error: 'Note not found.' });
@@ -735,40 +777,40 @@ async function createApp() {
       note.isTrashed = false;
       note.trashedAt = null;
       note.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ note });
-    },
+    }),
   );
 
   app.delete(
     '/api/notes/trash/empty',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       db.notes = db.notes.filter((n) => !(n.ownerId === userId && n.isTrashed));
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true });
-    },
+    }),
   );
 
   app.delete(
     '/api/notes/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       const before = db.notes.length;
       db.notes = db.notes.filter((n) => !(n.id === req.params.id && n.ownerId === userId));
       if (db.notes.length === before) {
         res.status(404).json({ error: 'Note not found.' });
         return;
       }
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true });
-    },
+    }),
   );
 
   // --- Categories CRUD ---
@@ -776,7 +818,7 @@ async function createApp() {
     '/api/categories',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
       const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 50) : '';
@@ -784,7 +826,7 @@ async function createApp() {
         res.status(400).json({ error: 'Category name cannot be empty.' });
         return;
       }
-      const db = readDatabase();
+      const db = await readDatabase();
       const nowIso = new Date().toISOString();
       const category = {
         id: createId('cat'),
@@ -796,16 +838,16 @@ async function createApp() {
         updatedAt: nowIso,
       };
       db.categories.push(category);
-      writeDatabase(db);
+      await writeDatabase(db);
       res.status(201).json({ category });
-    },
+    }),
   );
 
   app.put(
     '/api/categories/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
       const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 50) : '';
@@ -813,7 +855,7 @@ async function createApp() {
         res.status(400).json({ error: 'Category name cannot be empty.' });
         return;
       }
-      const db = readDatabase();
+      const db = await readDatabase();
       const category = db.categories.find(
         (c) => c.id === req.params.id && c.ownerId === userId,
       );
@@ -824,18 +866,18 @@ async function createApp() {
       category.name = name;
       category.color = sanitizeColor(body?.color);
       category.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ category });
-    },
+    }),
   );
 
   app.delete(
     '/api/categories/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       const category = db.categories.find(
         (c) => c.id === req.params.id && c.ownerId === userId,
       );
@@ -848,9 +890,9 @@ async function createApp() {
         return;
       }
       db.categories = db.categories.filter((c) => c.id !== category.id);
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true });
-    },
+    }),
   );
 
   // --- Reminders CRUD ---
@@ -858,7 +900,7 @@ async function createApp() {
     '/api/reminders',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
       const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 200) : '';
@@ -871,7 +913,7 @@ async function createApp() {
         return;
       }
 
-      const db = readDatabase();
+      const db = await readDatabase();
       const nowIso = new Date().toISOString();
       const reminder = {
         id: createId('rem'),
@@ -885,16 +927,16 @@ async function createApp() {
         updatedAt: nowIso,
       };
       db.reminders.push(reminder);
-      writeDatabase(db);
+      await writeDatabase(db);
       res.status(201).json({ reminder });
-    },
+    }),
   );
 
   app.put(
     '/api/reminders/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
       const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 200) : '';
@@ -907,7 +949,7 @@ async function createApp() {
         return;
       }
 
-      const db = readDatabase();
+      const db = await readDatabase();
       const reminder = db.reminders.find(
         (r) => r.id === req.params.id && r.ownerId === userId,
       );
@@ -920,19 +962,19 @@ async function createApp() {
       reminder.remindAt = remindAt;
       if (typeof body?.completed === 'boolean') reminder.completed = body.completed;
       reminder.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ reminder });
-    },
+    }),
   );
 
   app.patch(
     '/api/reminders/:id/toggle',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
-      const db = readDatabase();
+      const db = await readDatabase();
       const reminder = db.reminders.find(
         (r) => r.id === req.params.id && r.ownerId === userId,
       );
@@ -942,18 +984,18 @@ async function createApp() {
       }
       reminder.completed = Boolean(body?.completed);
       reminder.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ reminder });
-    },
+    }),
   );
 
   app.delete(
     '/api/reminders/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       const before = db.reminders.length;
       db.reminders = db.reminders.filter(
         (r) => !(r.id === req.params.id && r.ownerId === userId),
@@ -962,9 +1004,9 @@ async function createApp() {
         res.status(404).json({ error: 'Reminder not found.' });
         return;
       }
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true });
-    },
+    }),
   );
 
   // --- Checklist Tasks CRUD ---
@@ -972,7 +1014,7 @@ async function createApp() {
     '/api/tasks',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
       const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 300) : '';
@@ -983,7 +1025,7 @@ async function createApp() {
       const priority: TaskPriority =
         body?.priority === 'high' || body?.priority === 'low' ? body.priority : 'medium';
 
-      const db = readDatabase();
+      const db = await readDatabase();
       const nowIso = new Date().toISOString();
       const task = {
         id: createId('task'),
@@ -995,19 +1037,19 @@ async function createApp() {
         updatedAt: nowIso,
       };
       db.tasks.push(task);
-      writeDatabase(db);
+      await writeDatabase(db);
       res.status(201).json({ task });
-    },
+    }),
   );
 
   app.put(
     '/api/tasks/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
       const body = req.body as Record<string, unknown> | undefined;
-      const db = readDatabase();
+      const db = await readDatabase();
       const task = db.tasks.find((t) => t.id === req.params.id && t.ownerId === userId);
       if (!task) {
         res.status(404).json({ error: 'Task not found.' });
@@ -1026,27 +1068,27 @@ async function createApp() {
         task.priority = body.priority;
       }
       task.updatedAt = new Date().toISOString();
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ task });
-    },
+    }),
   );
 
   app.delete(
     '/api/tasks/:id',
     verifyMutationOrigin,
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.authUser!.id;
-      const db = readDatabase();
+      const db = await readDatabase();
       const before = db.tasks.length;
       db.tasks = db.tasks.filter((t) => !(t.id === req.params.id && t.ownerId === userId));
       if (db.tasks.length === before) {
         res.status(404).json({ error: 'Task not found.' });
         return;
       }
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true });
-    },
+    }),
   );
 
   // --- Export Endpoints ---
@@ -1058,33 +1100,28 @@ async function createApp() {
     }
 
     const title = typeof body.title === 'string' ? body.title.trim() : '';
-    const content = typeof body.content === 'string' ? body.content.trim() : '';
-    const categoryName = typeof body.categoryName === 'string' ? body.categoryName.trim() : 'General';
-    const reminderAt = typeof body.reminderAt === 'string' ? body.reminderAt.trim() : '';
+    const remindAt = typeof body.remindAt === 'string' ? body.remindAt.trim() : '';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
 
-    if (!reminderAt) {
-      res.status(400).json({ error: 'reminderAt is required.' });
+    if (!title || !remindAt) {
+      res.status(400).json({ error: 'title and remindAt are required.' });
       return;
     }
 
-    const startDate = new Date(reminderAt);
+    const startDate = new Date(remindAt);
     if (Number.isNaN(startDate.getTime())) {
-      res.status(400).json({ error: 'Invalid reminderAt date format.' });
+      res.status(400).json({ error: 'Invalid remindAt date.' });
       return;
     }
 
     const endDate = new Date(startDate.getTime() + 30 * 60 * 1000);
+    const uid = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}@notenest.app`;
     const nowStamp = formatIcsUtcDate(new Date());
-    const uid = `notenest-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@notenest.app`;
 
-    const safeTitle = sanitizeIcsText(title || 'NoteNest Reminder', 200);
-    const safeDesc = sanitizeIcsText(content || `Category: ${categoryName}`, 1000);
-    const safeCategory = sanitizeIcsText(categoryName || 'NoteNest', 50);
-
-    const icsLines = [
+    const ics = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
-      'PRODID:-//NoteNest//Productivity Workspace//EN',
+      'PRODID:-//NoteNest//Productivity Reminders//EN',
       'CALSCALE:GREGORIAN',
       'METHOD:PUBLISH',
       'BEGIN:VEVENT',
@@ -1092,22 +1129,21 @@ async function createApp() {
       `DTSTAMP:${nowStamp}`,
       `DTSTART:${formatIcsUtcDate(startDate)}`,
       `DTEND:${formatIcsUtcDate(endDate)}`,
-      `SUMMARY:${safeTitle}`,
-      `DESCRIPTION:${safeDesc}`,
-      `CATEGORIES:${safeCategory}`,
+      `SUMMARY:${sanitizeIcsText(title, 180)}`,
+      `DESCRIPTION:${sanitizeIcsText(description || 'Scheduled NoteNest reminder', 400)}`,
       'BEGIN:VALARM',
-      'TRIGGER:-PT10M',
       'ACTION:DISPLAY',
-      `DESCRIPTION:${safeTitle}`,
+      `DESCRIPTION:${sanitizeIcsText(title, 180)}`,
+      'TRIGGER:-PT5M',
       'END:VALARM',
       'END:VEVENT',
       'END:VCALENDAR',
-    ];
+    ].join('\r\n');
 
     const filename = `${sanitizeFilename(title, 'notenest-reminder')}.ics`;
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.send(icsLines.join('\r\n'));
+    res.send(ics);
   });
 
   app.post('/api/notes/export', verifyMutationOrigin, requireAuth, (req: Request, res: Response) => {
@@ -1236,55 +1272,62 @@ async function createApp() {
   });
 
   // --- Protected Hidden Admin Routes (Strictly Verified via ADMIN_EMAIL on Server) ---
-  app.get('/api/admin/overview', requireAuth, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-    const db = readDatabase();
-    const now = Date.now();
-    const activeSessions = db.sessions.filter((s) => s.expiresAt > now);
+  app.get(
+    '/api/admin/overview',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const db = await readDatabase();
+      const now = Date.now();
+      const activeSessions = db.sessions.filter((s) => s.expiresAt > now);
 
-    const users = db.users
-      .map((u) => ({
-        id: u.id,
-        fullName: u.fullName,
-        email: u.email,
-        isAdmin: isAuthorizedAdminEmail(u.email),
-        activeSessionCount: activeSessions.filter((s) => s.userId === u.id).length,
-        noteCount: db.notes.filter((n) => n.ownerId === u.id && !n.isTrashed).length,
-        createdAt: u.createdAt,
-      }))
-      .sort((a, b) => (a.isAdmin === b.isAdmin ? a.createdAt.localeCompare(b.createdAt) : a.isAdmin ? -1 : 1));
+      const users = db.users
+        .map((u) => ({
+          id: u.id,
+          fullName: u.fullName,
+          email: u.email,
+          isAdmin: isAuthorizedAdminEmail(u.email),
+          activeSessionCount: activeSessions.filter((s) => s.userId === u.id).length,
+          noteCount: db.notes.filter((n) => n.ownerId === u.id && !n.isTrashed).length,
+          createdAt: u.createdAt,
+        }))
+        .sort((a, b) =>
+          a.isAdmin === b.isAdmin ? a.createdAt.localeCompare(b.createdAt) : a.isAdmin ? -1 : 1,
+        );
 
-    res.json({
-      authorizedAdminEmail: req.authUser!.email,
-      settings: {
-        allowPublicRegistration: db.settings.allowPublicRegistration,
-        envLocked: process.env.ALLOW_PUBLIC_REGISTRATION === 'false',
-        updatedAt: db.settings.updatedAt,
-      },
-      stats: {
-        totalUsers: db.users.length,
-        activeSessions: activeSessions.length,
-        totalNotes: db.notes.filter((n) => !n.isTrashed).length,
-        totalReminders: db.reminders.length,
-        totalTasks: db.tasks.length,
-      },
-      users,
-      securityEvents: db.securityEvents.slice(0, 30),
-    });
-  });
+      res.json({
+        authorizedAdminEmail: req.authUser!.email,
+        settings: {
+          allowPublicRegistration: db.settings.allowPublicRegistration,
+          envLocked: process.env.ALLOW_PUBLIC_REGISTRATION === 'false',
+          updatedAt: db.settings.updatedAt,
+        },
+        stats: {
+          totalUsers: db.users.length,
+          activeSessions: activeSessions.length,
+          totalNotes: db.notes.filter((n) => !n.isTrashed).length,
+          totalReminders: db.reminders.length,
+          totalTasks: db.tasks.length,
+        },
+        users,
+        securityEvents: db.securityEvents.slice(0, 30),
+      });
+    }),
+  );
 
   app.patch(
     '/api/admin/settings',
     verifyMutationOrigin,
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const body = req.body as Record<string, unknown> | undefined;
       if (!body || typeof body.allowPublicRegistration !== 'boolean') {
         res.status(400).json({ error: 'allowPublicRegistration boolean is required.' });
         return;
       }
 
-      const db = readDatabase();
+      const db = await readDatabase();
       db.settings.allowPublicRegistration = body.allowPublicRegistration;
       db.settings.updatedAt = new Date().toISOString();
       recordSecurityEvent(
@@ -1295,7 +1338,7 @@ async function createApp() {
           ? 'Enabled standard user registration.'
           : 'Enabled owner-only registration lock.',
       );
-      writeDatabase(db);
+      await writeDatabase(db);
 
       res.json({
         settings: {
@@ -1304,7 +1347,7 @@ async function createApp() {
           updatedAt: db.settings.updatedAt,
         },
       });
-    },
+    }),
   );
 
   app.post(
@@ -1312,8 +1355,8 @@ async function createApp() {
     verifyMutationOrigin,
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
-      const db = readDatabase();
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const db = await readDatabase();
       const before = db.sessions.length;
       db.sessions = db.sessions.filter(
         (s) => s.userId !== req.authUser!.id || s.tokenHash === req.sessionTokenHash,
@@ -1325,9 +1368,9 @@ async function createApp() {
         req.authUser!.email,
         `Revoked ${revokedCount} other session(s) for owner account.`,
       );
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true, revokedCount });
-    },
+    }),
   );
 
   app.post(
@@ -1335,8 +1378,8 @@ async function createApp() {
     verifyMutationOrigin,
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
-      const db = readDatabase();
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const db = await readDatabase();
       const targetUser = db.users.find((u) => u.id === req.params.id);
       if (!targetUser) {
         res.status(404).json({ error: 'User not found.' });
@@ -1356,9 +1399,9 @@ async function createApp() {
         req.authUser!.email,
         `Revoked ${revokedCount} session(s) for ${targetUser.email}.`,
       );
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true, revokedCount });
-    },
+    }),
   );
 
   app.delete(
@@ -1366,8 +1409,8 @@ async function createApp() {
     verifyMutationOrigin,
     requireAuth,
     requireAdmin,
-    (req: AuthenticatedRequest, res: Response) => {
-      const db = readDatabase();
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const db = await readDatabase();
       const targetUser = db.users.find((u) => u.id === req.params.id);
       if (!targetUser) {
         res.status(404).json({ error: 'User not found.' });
@@ -1390,44 +1433,72 @@ async function createApp() {
         req.authUser!.email,
         `Removed user account ${targetUser.email}.`,
       );
-      writeDatabase(db);
+      await writeDatabase(db);
       res.json({ ok: true });
-    },
+    }),
   );
 
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Production build not found.');
-      }
-    });
+  if (!IS_VERCEL) {
+    if (!isProduction) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR !== 'true',
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        const indexFile = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Production build not found.');
+        }
+      });
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NoteNest server running on http://0.0.0.0:${PORT}`);
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled NoteNest API error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'An internal server error occurred.' });
   });
+
+  return app;
 }
 
-createApp().catch((err) => {
-  console.error('Failed to start NoteNest server:', err);
-  process.exit(1);
-});
+let cachedAppPromise: Promise<Express> | null = null;
+
+export function getApp(): Promise<Express> {
+  if (!cachedAppPromise) {
+    cachedAppPromise = createApp();
+  }
+  return cachedAppPromise;
+}
+
+export async function handleApiRequest(req: Request, res: Response): Promise<void> {
+  const app = await getApp();
+  app(req, res);
+}
+
+if (!IS_VERCEL) {
+  getApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`NoteNest server running on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start NoteNest server:', err);
+      process.exit(1);
+    });
+}

@@ -1,13 +1,18 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.resolve(__dirname, '..', 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const LOCAL_DATA_DIR = path.resolve(__dirname, '..', 'data');
+const VERCEL_TMP_DIR = path.join(os.tmpdir(), 'notenest-data');
+const DATA_DIR = IS_VERCEL ? VERCEL_TMP_DIR : LOCAL_DATA_DIR;
 const STORE_PATH = path.join(DATA_DIR, 'notenest-store.json');
+const REDIS_STORE_KEY = 'notenest:db:v1';
 
 export type NoteColor = 'indigo' | 'emerald' | 'amber' | 'rose' | 'sky' | 'slate';
 export type TaskPriority = 'low' | 'medium' | 'high';
@@ -136,53 +141,126 @@ function createEmptyDb(): NoteNestDatabase {
   };
 }
 
+function normalizeParsedDb(parsed: Partial<NoteNestDatabase> | null | undefined): NoteNestDatabase {
+  if (!parsed || typeof parsed !== 'object') {
+    return createEmptyDb();
+  }
+  return {
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+    notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+    reminders: Array.isArray(parsed.reminders) ? parsed.reminders : [],
+    tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+    settings:
+      parsed.settings && typeof parsed.settings === 'object'
+        ? {
+            allowPublicRegistration:
+              typeof parsed.settings.allowPublicRegistration === 'boolean'
+                ? parsed.settings.allowPublicRegistration
+                : true,
+            updatedAt:
+              typeof parsed.settings.updatedAt === 'string'
+                ? parsed.settings.updatedAt
+                : new Date().toISOString(),
+          }
+        : {
+            allowPublicRegistration: true,
+            updatedAt: new Date().toISOString(),
+          },
+    securityEvents: Array.isArray(parsed.securityEvents) ? parsed.securityEvents : [],
+  };
+}
+
+function getRedisRestConfig(): { url: string; token: string } | null {
+  const url = (
+    process.env.KV_REST_API_URL ||
+    process.env.UPSTASH_REDIS_REST_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const token = (
+    process.env.KV_REST_API_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
+    ''
+  ).trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+
+export function getStorageMode(): 'redis' | 'vercel-tmp' | 'local-file' {
+  if (getRedisRestConfig()) return 'redis';
+  return IS_VERCEL ? 'vercel-tmp' : 'local-file';
+}
+
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
 }
 
-export function readDatabase(): NoteNestDatabase {
+async function redisCommand(
+  config: { url: string; token: string },
+  command: string[],
+): Promise<unknown> {
+  const response = await fetch(config.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(command),
+  });
+  if (!response.ok) {
+    throw new Error(`Redis storage request failed with status ${response.status}`);
+  }
+  const payload = (await response.json()) as { result?: unknown; error?: string };
+  if (payload.error) {
+    throw new Error(`Redis storage error: ${payload.error}`);
+  }
+  return payload.result;
+}
+
+export async function readDatabase(): Promise<NoteNestDatabase> {
+  const redis = getRedisRestConfig();
+  if (redis) {
+    const raw = await redisCommand(redis, ['GET', REDIS_STORE_KEY]);
+    if (typeof raw !== 'string' || !raw.trim()) {
+      const empty = createEmptyDb();
+      await writeDatabase(empty);
+      return empty;
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<NoteNestDatabase>;
+      return normalizeParsedDb(parsed);
+    } catch {
+      return createEmptyDb();
+    }
+  }
+
   ensureDataDir();
   if (!fs.existsSync(STORE_PATH)) {
     const empty = createEmptyDb();
-    writeDatabase(empty);
+    await writeDatabase(empty);
     return empty;
   }
   try {
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<NoteNestDatabase>;
-    return {
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      categories: Array.isArray(parsed.categories) ? parsed.categories : [],
-      notes: Array.isArray(parsed.notes) ? parsed.notes : [],
-      reminders: Array.isArray(parsed.reminders) ? parsed.reminders : [],
-      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
-      settings:
-        parsed.settings && typeof parsed.settings === 'object'
-          ? {
-              allowPublicRegistration:
-                typeof parsed.settings.allowPublicRegistration === 'boolean'
-                  ? parsed.settings.allowPublicRegistration
-                  : true,
-              updatedAt:
-                typeof parsed.settings.updatedAt === 'string'
-                  ? parsed.settings.updatedAt
-                  : new Date().toISOString(),
-            }
-          : {
-              allowPublicRegistration: true,
-              updatedAt: new Date().toISOString(),
-            },
-      securityEvents: Array.isArray(parsed.securityEvents) ? parsed.securityEvents : [],
-    };
+    return normalizeParsedDb(parsed);
   } catch {
     return createEmptyDb();
   }
 }
 
-export function writeDatabase(db: NoteNestDatabase): void {
+export async function writeDatabase(db: NoteNestDatabase): Promise<void> {
+  const redis = getRedisRestConfig();
+  if (redis) {
+    await redisCommand(redis, ['SET', REDIS_STORE_KEY, JSON.stringify(db)]);
+    return;
+  }
+
   ensureDataDir();
   const tmpPath = `${STORE_PATH}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
@@ -357,7 +435,7 @@ export function seedStarterWorkspaceForUser(db: NoteNestDatabase, userId: string
       id: createId('rem'),
       ownerId: userId,
       title: 'Prepare Design Presentation Deck',
-      description: 'Review slide flow and demo walkthrough notes.',
+      description: 'Review slide flow and demo walkthrough deck notes.',
       remindAt: tomorrow.toISOString(),
       completed: false,
       noteId: '',

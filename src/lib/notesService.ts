@@ -68,6 +68,15 @@ export interface ForgotPasswordResponse {
   instructions?: string;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+function buildApiUrl(path: string): string {
+  if (!API_BASE_URL) return path;
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 async function apiRequest<T>(
   url: string,
   options: RequestInit = {},
@@ -80,18 +89,29 @@ async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(url, {
-    ...options,
-    credentials: 'include',
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(buildApiUrl(url), {
+      ...options,
+      credentials: 'include',
+      headers,
+    });
+  } catch {
+    throw new Error('Unable to reach the NoteNest API server. Please check your connection.');
+  }
 
-  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  const contentType = response.headers.get('content-type') || '';
+  const data = contentType.includes('application/json')
+    ? ((await response.json().catch(() => ({}))) as Record<string, unknown>)
+    : ({} as Record<string, unknown>);
+
   if (!response.ok) {
     const errMsg =
       typeof data.error === 'string'
         ? data.error
-        : `Request failed with status ${response.status}`;
+        : response.status === 404
+          ? `API route not found (${url}). Verify the backend API is deployed.`
+          : `Request failed with status ${response.status}`;
     const err = new Error(errMsg) as Error & { payload?: Record<string, unknown>; status?: number };
     err.payload = data;
     err.status = response.status;
@@ -209,7 +229,7 @@ export async function logoutAccount(): Promise<void> {
 }
 
 export async function requestPasswordReset(email: string): Promise<ForgotPasswordResponse> {
-  const response = await fetch('/api/auth/forgot-password', {
+  const response = await fetch(buildApiUrl('/api/auth/forgot-password'), {
     method: 'POST',
     credentials: 'include',
     headers: {
